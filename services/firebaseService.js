@@ -3,12 +3,14 @@ const fs = require('fs-extra');
 const path = require('path');
 const mime = require('mime-types');
 const { encode } = require('blurhash');
+const DuplicateTracker = require('./duplicateTracker');
 
 class FirebaseService {
   constructor(projectId, privateKey, clientEmail, storageBucket) {
     this.projectId = projectId;
     this.storageBucket = storageBucket;
     this.db = null;
+    this.duplicateTracker = new DuplicateTracker();
     this.initializeApp(privateKey, clientEmail);
   }
 
@@ -32,10 +34,14 @@ class FirebaseService {
           storageBucket: this.storageBucket
         });
 
-        // Initialize Firestore
-        this.db = admin.firestore();
-        console.log('Firebase Admin SDK and Firestore initialized successfully');
+        console.log('Firebase Admin SDK initialized successfully');
+      } else {
+        console.log('Firebase Admin SDK already initialized, reusing existing instance');
       }
+
+      // Initialize Firestore (this works even if app was already initialized)
+      this.db = admin.firestore();
+      console.log('Firestore initialized successfully');
     } catch (error) {
       console.error('Failed to initialize Firebase:', error.message);
       throw error;
@@ -151,6 +157,27 @@ class FirebaseService {
   }
 
   /**
+   * Create photo document in dynamic-wallpapers subcollection
+   * @param {string} folderName - Time period folder name (1, 2, 3, 4)
+   * @param {Object} photoData - Photo data object
+   * @returns {Promise<string>} Document ID
+   */
+  async createDynamicWallpaperDocument(folderName, photoData) {
+    try {
+      const docRef = await this.db
+        .collection('dynamic-wallpapers')
+        .doc(folderName)
+        .collection('wallpapers')
+        .add(photoData);
+      console.log(`Created dynamic wallpaper document: ${folderName}/wallpapers/${docRef.id}`);
+      return docRef.id;
+    } catch (error) {
+      console.error(`Failed to create dynamic wallpaper document for ${folderName}:`, error.message);
+      throw error;
+    }
+  }
+
+  /**
    * Update category document in Firestore
    * @param {string} categoryKey - Category key (e.g., 'nature', 'abstract')
    * @param {Object} categoryData - Category data object
@@ -182,6 +209,124 @@ class FirebaseService {
   }
 
   /**
+   * Upload dynamic wallpaper to Firebase Storage
+   * @param {string} filePath - Local file path
+   * @param {Object} photoMetadata - Photo metadata from API
+   * @param {string} source - Source API (pexels/pixabay)
+   * @param {string} folderName - Time period folder name (1, 2, 3, 4)
+   * @param {number} timePeriod - Time period number
+   * @param {string} timePeriodName - Time period name (morning, afternoon, etc.)
+   * @param {string} keyword - Search keyword used
+   * @param {Array} thumbnails - Array of thumbnail objects
+   * @returns {Promise<Object>} Upload result with URL and metadata
+   */
+  async uploadDynamicWallpaper(filePath, photoMetadata, source, folderName, timePeriod, timePeriodName, keyword, thumbnails = []) {
+    try {
+      // Check for duplicates before uploading
+      const isDuplicate = await this.isDuplicatePhoto(photoMetadata);
+      if (isDuplicate) {
+        console.log(`⏭️  Skipping duplicate upload: ${photoMetadata.source}_${photoMetadata.id}`);
+        return null; // Return null to indicate skipped upload
+      }
+
+      const fileName = path.basename(filePath);
+      
+      // Upload main image to dynamic-wallpapers/{folderName}/ folder
+      const mainImagePath = `dynamic-wallpapers/${folderName}/${fileName}`;
+      const mainImageURL = await this.uploadFile(filePath, mainImagePath, photoMetadata);
+
+      // Upload thumbnails to thumbnails folder
+      const thumbnailURLs = [];
+      let primaryThumbnailURL = null;
+      
+      for (const thumbnail of thumbnails) {
+        try {
+          const thumbnailPath = `dynamic-wallpapers/thumbnails/${thumbnail.filename}`;
+          const thumbnailURL = await this.uploadFile(thumbnail.path, thumbnailPath, {
+            ...photoMetadata,
+            isThumbnail: true,
+            thumbnailSize: thumbnail.size,
+            originalImage: fileName,
+            timePeriod: timePeriod,
+            timePeriodName: timePeriodName
+          });
+          
+          thumbnailURLs.push({
+            size: thumbnail.size,
+            filename: thumbnail.filename,
+            path: thumbnailPath,
+            url: thumbnailURL
+          });
+
+          // Use small thumbnail as primary thumbnail
+          if (thumbnail.size === 'small' && !primaryThumbnailURL) {
+            primaryThumbnailURL = thumbnailURL;
+          }
+        } catch (error) {
+          console.warn(`Failed to upload thumbnail ${thumbnail.filename}:`, error.message);
+        }
+      }
+
+      // Generate blur hash
+      const blurHash = await this.generateBlurHash(filePath);
+
+      // Create photo document for Firestore
+      const photoId = `${source}_${photoMetadata.id}`;
+      const photoDocument = {
+        id: photoId,
+        title: photoMetadata.alt || `${timePeriodName} wallpaper`,
+        description: `Beautiful ${timePeriodName} wallpaper from ${keyword}`,
+        photographer: photoMetadata.photographer,
+        photographerUrl: photoMetadata.photographerUrl,
+        category: 'dynamic-wallpapers',
+        timePeriod: timePeriod,
+        timePeriodName: timePeriodName,
+        keyword: keyword,
+        tags: this.generateTagsFromMetadata(photoMetadata, timePeriodName),
+        width: photoMetadata.width,
+        height: photoMetadata.height,
+        downloadUrl: mainImageURL,
+        thumbnailUrl: primaryThumbnailURL || mainImageURL,
+        blurHash: blurHash,
+        createdAt: new Date().toISOString(),
+        downloadCount: 0,
+        visitCount: 1,
+        isFeatured: false,
+        source: source,
+        originalUrl: photoMetadata.originalUrl,
+        color: photoMetadata.color || '#FF6B6B'
+      };
+
+      // Create photo document in main photos collection
+      const mainPhotoId = await this.createPhotoDocument(photoDocument);
+
+      // Create photo document in dynamic-wallpapers subcollection
+      const dynamicPhotoId = await this.createDynamicWallpaperDocument(folderName, photoDocument);
+
+      return {
+        fileName,
+        timePeriod,
+        timePeriodName,
+        keyword,
+        photoId: mainPhotoId,
+        dynamicPhotoId: dynamicPhotoId,
+        mainImage: {
+          path: mainImagePath,
+          url: mainImageURL
+        },
+        thumbnails: thumbnailURLs,
+        metadata: photoMetadata,
+        firestoreDocument: photoDocument,
+        uploadedAt: new Date().toISOString()
+      };
+
+    } catch (error) {
+      console.error(`Failed to upload dynamic wallpaper ${filePath}:`, error.message);
+      throw error;
+    }
+  }
+
+  /**
    * Upload image with metadata to Firebase Storage and create Firestore documents
    * @param {string} filePath - Local file path
    * @param {Object} photoMetadata - Photo metadata from API
@@ -192,6 +337,13 @@ class FirebaseService {
    */
   async uploadImage(filePath, photoMetadata, source, category = 'general', thumbnails = []) {
     try {
+      // Check for duplicates before uploading
+      const isDuplicate = await this.isDuplicatePhoto(photoMetadata);
+      if (isDuplicate) {
+        console.log(`⏭️  Skipping duplicate upload: ${photoMetadata.source}_${photoMetadata.id}`);
+        return null; // Return null to indicate skipped upload
+      }
+
       const fileName = path.basename(filePath);
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
       
@@ -249,6 +401,7 @@ class FirebaseService {
         blurHash: blurHash,
         createdAt: new Date().toISOString(),
         downloadCount: 0,
+        visitCount: 1,
         isFeatured: false,
         source: source,
         originalUrl: photoMetadata.originalUrl,
@@ -293,6 +446,7 @@ class FirebaseService {
   async batchUploadImages(uploadData) {
     const results = [];
     const errors = [];
+    const skipped = [];
 
     for (const data of uploadData) {
       try {
@@ -303,7 +457,17 @@ class FirebaseService {
           data.category || 'general',
           data.thumbnails || []
         );
-        results.push(result);
+        
+        if (result === null) {
+          // Photo was skipped due to duplicate
+          skipped.push({
+            filePath: data.filePath,
+            photoId: `${data.metadata.source}_${data.metadata.id}`,
+            reason: 'duplicate'
+          });
+        } else {
+          results.push(result);
+        }
       } catch (error) {
         errors.push({
           filePath: data.filePath,
@@ -316,13 +480,82 @@ class FirebaseService {
       console.warn(`${errors.length} files failed to upload:`, errors);
     }
 
+    if (skipped.length > 0) {
+      console.log(`⏭️  ${skipped.length} files skipped due to duplicates`);
+    }
+
     return {
       successful: results,
       failed: errors,
+      skipped: skipped,
       summary: {
         total: uploadData.length,
         successful: results.length,
-        failed: errors.length
+        failed: errors.length,
+        skipped: skipped.length
+      }
+    };
+  }
+
+  /**
+   * Batch upload dynamic wallpapers to specific time period folders
+   * @param {Array} uploadData - Array of {filePath, metadata, source, timePeriod, timePeriodName, keyword, thumbnails}
+   * @param {string} folderName - Time period folder name (1, 2, 3, 4)
+   * @returns {Promise<Array>} Array of upload results
+   */
+  async batchUploadDynamicWallpapers(uploadData, folderName) {
+    const results = [];
+    const errors = [];
+    const skipped = [];
+
+    for (const data of uploadData) {
+      try {
+        const result = await this.uploadDynamicWallpaper(
+          data.filePath, 
+          data.metadata, 
+          data.source, 
+          folderName,
+          data.timePeriod,
+          data.timePeriodName,
+          data.keyword,
+          data.thumbnails || []
+        );
+        
+        if (result === null) {
+          // Photo was skipped due to duplicate
+          skipped.push({
+            filePath: data.filePath,
+            photoId: `${data.metadata.source}_${data.metadata.id}`,
+            reason: 'duplicate'
+          });
+        } else {
+          results.push(result);
+        }
+      } catch (error) {
+        errors.push({
+          filePath: data.filePath,
+          error: error.message
+        });
+      }
+    }
+
+    if (errors.length > 0) {
+      console.warn(`${errors.length} files failed to upload:`, errors);
+    }
+
+    if (skipped.length > 0) {
+      console.log(`⏭️  ${skipped.length} files skipped due to duplicates`);
+    }
+
+    return {
+      successful: results,
+      failed: errors,
+      skipped: skipped,
+      summary: {
+        total: uploadData.length,
+        successful: results.length,
+        failed: errors.length,
+        skipped: skipped.length
       }
     };
   }
@@ -409,7 +642,7 @@ class FirebaseService {
       const snapshot = await this.db
         .collection('photos')
         .where('category', '==', category)
-        .limit(limit)
+        .limit(parseInt(limit))
         .get();
       
       return snapshot.docs.map(doc => doc.data());
@@ -431,7 +664,7 @@ class FirebaseService {
         .collection('categories')
         .doc(category)
         .collection('photos')
-        .limit(limit)
+        .limit(parseInt(limit))
         .get();
       
       return snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
@@ -453,6 +686,51 @@ class FirebaseService {
       console.error('Failed to get categories:', error.message);
       return [];
     }
+  }
+
+  /**
+   * Check if a photo already exists in Firestore
+   * @param {string} photoId - The photo ID to check
+   * @returns {Promise<boolean>} True if photo exists, false otherwise
+   */
+  async photoExists(photoId) {
+    try {
+      const snapshot = await this.db.collection('photos')
+        .where('id', '==', photoId)
+        .limit(1)
+        .get();
+      
+      return !snapshot.empty;
+    } catch (error) {
+      console.error(`Failed to check if photo ${photoId} exists:`, error.message);
+      return false;
+    }
+  }
+
+  /**
+   * Check if a photo is a duplicate before uploading
+   * @param {Object} photoMetadata - Photo metadata
+   * @returns {Promise<boolean>} True if duplicate, false otherwise
+   */
+  async isDuplicatePhoto(photoMetadata) {
+    const photoId = `${photoMetadata.source}_${photoMetadata.id}`;
+    
+    // Check local duplicate tracker first
+    if (this.duplicateTracker.isDuplicate(photoId)) {
+      console.log(`⏭️  Skipping duplicate photo (local): ${photoId}`);
+      return true;
+    }
+    
+    // Check Firestore for existing photo
+    const existsInFirestore = await this.photoExists(photoId);
+    if (existsInFirestore) {
+      console.log(`⏭️  Skipping duplicate photo (Firestore): ${photoId}`);
+      // Mark as processed in local tracker to avoid future checks
+      this.duplicateTracker.markAsProcessed(photoId);
+      return true;
+    }
+    
+    return false;
   }
 
   /**
@@ -482,6 +760,309 @@ class FirebaseService {
       console.log(`Deleted photo document: ${photoId}`);
     } catch (error) {
       console.error(`Failed to delete photo document ${photoId}:`, error.message);
+      throw error;
+    }
+  }
+
+  /**
+   * Save duplicate tracker state to disk
+   */
+  async saveDuplicateTracker() {
+    await this.duplicateTracker.save();
+  }
+
+  /**
+   * Get duplicate tracker statistics
+   * @returns {Object} Duplicate tracker stats
+   */
+  getDuplicateStats() {
+    return this.duplicateTracker.getStats();
+  }
+
+  /**
+   * Increment visit count for a photo
+   * @param {string} photoId - Photo document ID
+   * @returns {Promise<number>} New visit count
+   */
+  async incrementVisitCount(photoId) {
+    try {
+      const photoRef = this.db.collection('photos').doc(photoId);
+      const photoDoc = await photoRef.get();
+      
+      if (!photoDoc.exists) {
+        throw new Error(`Photo ${photoId} not found`);
+      }
+      
+      const currentVisitCount = photoDoc.data().visitCount || 0;
+      const newVisitCount = currentVisitCount + 1;
+      
+      await photoRef.update({
+        visitCount: newVisitCount
+      });
+      
+      console.log(`📊 Incremented visit count for ${photoId}: ${currentVisitCount} → ${newVisitCount}`);
+      return newVisitCount;
+    } catch (error) {
+      console.error(`Failed to increment visit count for ${photoId}:`, error.message);
+      throw error;
+    }
+  }
+
+  /**
+   * Get photo with visit count increment
+   * @param {string} photoId - Photo document ID
+   * @returns {Promise<Object>} Photo data with updated visit count
+   */
+  async getPhotoAndIncrementVisit(photoId) {
+    try {
+      const photoRef = this.db.collection('photos').doc(photoId);
+      const photoDoc = await photoRef.get();
+      
+      if (!photoDoc.exists) {
+        throw new Error(`Photo ${photoId} not found`);
+      }
+      
+      const photoData = photoDoc.data();
+      const newVisitCount = await this.incrementVisitCount(photoId);
+      
+      return {
+        ...photoData,
+        visitCount: newVisitCount
+      };
+    } catch (error) {
+      console.error(`Failed to get photo and increment visit count for ${photoId}:`, error.message);
+      throw error;
+    }
+  }
+
+  /**
+   * Get wallpapers from all categories
+   * @param {number} limit - Number of wallpapers to return
+   * @param {number} offset - Number of wallpapers to skip
+   * @param {string} source - Source filter (pexels, pixabay, all)
+   * @param {boolean} featured - Featured filter
+   * @returns {Promise<Array>} Array of wallpapers
+   */
+  async getAllWallpapers(limit = 20, offset = 0, source = 'all', featured = false) {
+    try {
+      let query = this.db.collection('photos').orderBy('createdAt', 'desc');
+
+      if (source !== 'all') {
+        query = query.where('source', '==', source);
+      }
+
+      if (featured) {
+        query = query.where('isFeatured', '==', true);
+      }
+
+      query = query.limit(parseInt(limit)).offset(parseInt(offset));
+
+      const snapshot = await query.get();
+      return snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    } catch (error) {
+      console.error('Failed to get all wallpapers:', error.message);
+      throw error;
+    }
+  }
+
+  /**
+   * Get wallpaper by ID
+   * @param {string} id - Wallpaper ID
+   * @returns {Promise<Object|null>} Wallpaper data or null
+   */
+  async getWallpaperById(id) {
+    try {
+      const doc = await this.db.collection('photos').doc(id).get();
+      
+      if (!doc.exists) {
+        return null;
+      }
+
+      return { id: doc.id, ...doc.data() };
+    } catch (error) {
+      console.error(`Failed to get wallpaper ${id}:`, error.message);
+      throw error;
+    }
+  }
+
+  /**
+   * Search wallpapers
+   * @param {string} query - Search query
+   * @param {number} limit - Number of results
+   * @param {number} offset - Number of results to skip
+   * @param {string} source - Source filter
+   * @returns {Promise<Array>} Array of matching wallpapers
+   */
+  async searchWallpapers(query, limit = 20, offset = 0, source = 'all') {
+    try {
+      const searchTerm = query.toLowerCase();
+      
+      let wallpapers = await this.getAllWallpapers(100, 0, source); // Get more for filtering
+      
+      // Filter by search term in title, description, tags, or photographer
+      const filtered = wallpapers.filter(wallpaper => {
+        const title = (wallpaper.title || '').toLowerCase();
+        const description = (wallpaper.description || '').toLowerCase();
+        const photographer = (wallpaper.photographer || '').toLowerCase();
+        const tags = (wallpaper.tags || []).join(' ').toLowerCase();
+        
+        return title.includes(searchTerm) || 
+               description.includes(searchTerm) || 
+               photographer.includes(searchTerm) || 
+               tags.includes(searchTerm);
+      });
+
+      // Apply pagination
+      return filtered.slice(offset, offset + limit);
+    } catch (error) {
+      console.error('Failed to search wallpapers:', error.message);
+      throw error;
+    }
+  }
+
+  /**
+   * Get featured wallpapers
+   * @param {number} limit - Number of wallpapers to return
+   * @param {number} offset - Number of wallpapers to skip
+   * @param {string} source - Source filter
+   * @returns {Promise<Array>} Array of featured wallpapers
+   */
+  async getFeaturedWallpapers(limit = 20, offset = 0, source = 'all') {
+    try {
+      return await this.getAllWallpapers(limit, offset, source, true);
+    } catch (error) {
+      console.error('Failed to get featured wallpapers:', error.message);
+      throw error;
+    }
+  }
+
+  /**
+   * Get dynamic wallpapers for time period
+   * @param {string} timePeriod - Time period (1, 2, 3, 4)
+   * @param {number} limit - Number of wallpapers to return
+   * @param {number} offset - Number of wallpapers to skip
+   * @param {string} source - Source filter
+   * @returns {Promise<Array>} Array of dynamic wallpapers
+   */
+  async getDynamicWallpapers(timePeriod, limit = 20, offset = 0, source = 'all') {
+    try {
+      let query = this.db
+        .collection('dynamic-wallpapers')
+        .doc(timePeriod)
+        .collection('wallpapers')
+        .orderBy('createdAt', 'desc');
+
+      if (source !== 'all') {
+        query = query.where('source', '==', source);
+      }
+
+      query = query.limit(parseInt(limit)).offset(parseInt(offset));
+
+      const snapshot = await query.get();
+      return snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    } catch (error) {
+      console.error(`Failed to get dynamic wallpapers for period ${timePeriod}:`, error.message);
+      throw error;
+    }
+  }
+
+  /**
+   * Get category by ID
+   * @param {string} id - Category ID
+   * @returns {Promise<Object|null>} Category data or null
+   */
+  async getCategoryById(id) {
+    try {
+      const doc = await this.db.collection('categories').doc(id).get();
+      
+      if (!doc.exists) {
+        return null;
+      }
+
+      return { id: doc.id, ...doc.data() };
+    } catch (error) {
+      console.error(`Failed to get category ${id}:`, error.message);
+      throw error;
+    }
+  }
+
+  /**
+   * Create new category
+   * @param {Object} categoryData - Category data
+   * @returns {Promise<string>} Category ID
+   */
+  async createCategory(categoryData) {
+    try {
+      const docRef = await this.db.collection('categories').add(categoryData);
+      console.log(`Created category: ${docRef.id}`);
+      return docRef.id;
+    } catch (error) {
+      console.error('Failed to create category:', error.message);
+      throw error;
+    }
+  }
+
+  /**
+   * Update category
+   * @param {string} categoryId - Category ID
+   * @param {Object} updateData - Update data
+   * @returns {Promise<void>}
+   */
+  async updateCategory(categoryId, updateData) {
+    try {
+      await this.db.collection('categories').doc(categoryId).update(updateData);
+      console.log(`Updated category: ${categoryId}`);
+    } catch (error) {
+      console.error(`Failed to update category ${categoryId}:`, error.message);
+      throw error;
+    }
+  }
+
+  /**
+   * Get category statistics
+   * @returns {Promise<Object>} Category statistics
+   */
+  async getCategoryStats() {
+    try {
+      const categoriesSnapshot = await this.db.collection('categories').get();
+      const photosSnapshot = await this.db.collection('photos').get();
+
+      const categories = categoriesSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      const photos = photosSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+
+      // Count photos per category
+      const categoryCounts = {};
+      photos.forEach(photo => {
+        const category = photo.category || 'uncategorized';
+        categoryCounts[category] = (categoryCounts[category] || 0) + 1;
+      });
+
+      // Count dynamic wallpapers per time period
+      const timePeriodCounts = {};
+      for (let period = 1; period <= 4; period++) {
+        try {
+          const periodSnapshot = await this.db
+            .collection('dynamic-wallpapers')
+            .doc(period.toString())
+            .collection('wallpapers')
+            .get();
+          timePeriodCounts[period] = periodSnapshot.size;
+        } catch (error) {
+          timePeriodCounts[period] = 0;
+        }
+      }
+
+      return {
+        totalCategories: categories.length,
+        totalPhotos: photos.length,
+        totalDynamicWallpapers: Object.values(timePeriodCounts).reduce((a, b) => a + b, 0),
+        categoryCounts,
+        timePeriodCounts,
+        featuredCategories: categories.filter(c => c.isFeatured).length,
+        featuredPhotos: photos.filter(p => p.isFeatured).length
+      };
+    } catch (error) {
+      console.error('Failed to get category stats:', error.message);
       throw error;
     }
   }

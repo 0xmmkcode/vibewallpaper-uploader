@@ -2,6 +2,7 @@ const axios = require('axios');
 const fs = require('fs-extra');
 const path = require('path');
 const RateLimiter = require('./rateLimiter');
+const DuplicateTracker = require('./duplicateTracker');
 
 class PexelsService {
   constructor(apiKey) {
@@ -14,6 +15,9 @@ class PexelsService {
     
     // Initialize rate limiter (200 requests per hour, 3 per minute for safety)
     this.rateLimiter = new RateLimiter(200, 3);
+    
+    // Initialize duplicate tracker
+    this.duplicateTracker = new DuplicateTracker();
   }
 
   /**
@@ -40,7 +44,9 @@ class PexelsService {
         });
       });
 
-      return response.data;
+      // Filter out duplicate photos before returning
+      const filteredResults = this.duplicateTracker.filterDuplicatePhotos(response.data);
+      return filteredResults;
     } catch (error) {
       if (error.response?.status === 429) {
         console.warn('⚠️  Rate limit exceeded. Waiting before retry...');
@@ -54,6 +60,31 @@ class PexelsService {
   }
 
   /**
+   * Search for images on Pexels with automatic pagination for category
+   * @param {string} query - Search keyword
+   * @param {string} category - Category name
+   * @param {number} perPage - Number of images per page (max 80)
+   * @returns {Promise<Object>} API response with photos
+   */
+  async searchPhotosForCategory(query, category, perPage = 10) {
+    // Get the next search strategy (keyword rotation + pagination)
+    const strategy = this.duplicateTracker.getNextSearchStrategy(category, query);
+    
+    if (strategy.isNewKeyword) {
+      console.log(`🔄 Using alternative keyword "${strategy.keyword}" for category "${category}" (original: "${query}")`);
+    }
+    
+    console.log(`📄 Fetching page ${strategy.page} for category "${category}" with keyword "${strategy.keyword}"`);
+    
+    const results = await this.searchPhotos(strategy.keyword, perPage, strategy.page);
+    
+    // Mark this page as processed for this category with the actual keyword used
+    this.duplicateTracker.markPageAsProcessed(category, strategy.keyword, strategy.page);
+    
+    return results;
+  }
+
+  /**
    * Download an image from Pexels
    * @param {Object} photo - Photo object from Pexels API
    * @param {string} downloadDir - Directory to save the image
@@ -61,6 +92,9 @@ class PexelsService {
    */
   async downloadPhoto(photo, downloadDir) {
     try {
+      // Mark photo as processed to prevent future duplicates
+      this.duplicateTracker.markPhotoAsProcessed(photo);
+      
       // Use the large size (2048px) if available, otherwise medium (1280px)
       const imageUrl = photo.src?.large2x || photo.src?.large || photo.src?.medium;
       
@@ -144,6 +178,37 @@ class PexelsService {
    */
   resetRateLimit() {
     this.rateLimiter.reset();
+  }
+
+  /**
+   * Save duplicate tracker state to disk
+   */
+  async saveDuplicateTracker() {
+    await this.duplicateTracker.save();
+  }
+
+  /**
+   * Get duplicate tracker statistics
+   * @returns {Object} Duplicate tracker stats
+   */
+  getDuplicateStats() {
+    return this.duplicateTracker.getStats();
+  }
+
+  /**
+   * Get count of processed images
+   * @returns {number} Number of processed images
+   */
+  getProcessedImageCount() {
+    return this.duplicateTracker.getProcessedCount();
+  }
+
+  /**
+   * Get category page statistics
+   * @returns {Object} Category page statistics
+   */
+  getCategoryPageStats() {
+    return this.duplicateTracker.getCategoryPageStats();
   }
 }
 

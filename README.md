@@ -4,13 +4,18 @@ A Node.js script that downloads images from Pexels API based on a keyword and up
 
 ## Features
 
-- 🔍 Search and download images from Pexels API
+- 🔍 Search and download images from **Pexels API** and **Pixabay API**
 - 📤 Upload images to Firebase Storage with metadata
 - 🏷️ Preserve photographer information and image metadata
 - 📊 Detailed logging and progress tracking
 - ⚡ Parallel processing for faster downloads
 - 🛡️ Comprehensive error handling
 - 🧹 Optional cleanup of local files after upload
+- 🔄 **Smart pagination** - Automatically fetches new images when calling same category multiple times
+- 🚫 **Duplicate prevention** - Tracks processed images to avoid re-downloading
+- 🎯 **Keyword rotation** - Uses alternative keywords for same category to increase variety
+- 📄 **Page tracking** - Remembers which pages have been processed per category
+- 🌐 **Multi-source support** - Download from both Pexels and Pixabay simultaneously
 
 ## Prerequisites
 
@@ -30,6 +35,11 @@ npm install
 
 #### Pexels API
 1. Go to [Pexels API](https://www.pexels.com/api/)
+2. Sign up for a free account
+3. Get your API key from the dashboard
+
+#### Pixabay API
+1. Go to [Pixabay API](https://pixabay.com/api/docs/)
 2. Sign up for a free account
 3. Get your API key from the dashboard
 
@@ -55,8 +65,9 @@ cp env.example .env
 2. Fill in your API keys and Firebase credentials in `.env`:
 
 ```env
-# Pexels API Configuration
+# Image Source API Keys (at least one is required)
 PEXELS_API_KEY=your_pexels_api_key_here
+PIXABAY_API_KEY=your_pixabay_api_key_here
 
 # Firebase Configuration
 FIREBASE_PROJECT_ID=your_firebase_project_id
@@ -79,6 +90,29 @@ node index.js "mountain landscape"
 
 # Download images with default keyword (nature)
 node index.js
+
+# Download images for a specific category
+node index.js "sunset" "nature"
+
+# Reset pagination for a category (start from page 1)
+node index.js "nature" "nature" --reset-pagination
+```
+
+### Testing Pagination
+
+Use the test scripts to see how pagination works:
+
+```bash
+# Test Pexels pagination
+node test_pagination.js "nature" "nature" 1
+node test_pagination.js "nature" "nature" 2
+
+# Test Pixabay pagination
+node test_pixabay.js "yellow flowers" "flowers" 1
+node test_pixabay.js "yellow flowers" "flowers" 2
+
+# Test both sources together
+node index.js "nature" "nature"
 ```
 
 ### Programmatic Usage
@@ -96,30 +130,66 @@ await downloader.downloadAndUploadImages('sunset', {
 
 | Environment Variable | Description | Default |
 |---------------------|-------------|---------|
-| `PEXELS_API_KEY` | Your Pexels API key | Required |
+| `PEXELS_API_KEY` | Your Pexels API key | Optional* |
+| `PIXABAY_API_KEY` | Your Pixabay API key | Optional* |
 | `FIREBASE_PROJECT_ID` | Firebase project ID | Required |
 | `FIREBASE_PRIVATE_KEY` | Firebase private key | Required |
 | `FIREBASE_CLIENT_EMAIL` | Firebase client email | Required |
 | `FIREBASE_STORAGE_BUCKET` | Firebase storage bucket name | Required |
 | `DOWNLOAD_DIR` | Local directory for downloads | `./downloads` |
-| `MAX_IMAGES_PER_SOURCE` | Max images per API source | `10` |
+| `MAX_IMAGES_PER_SOURCE` | Max images per API source | `50` |
+
+*At least one image source API key is required
 
 ## File Structure
 
 ```
 ├── index.js                 # Main application file
+├── test_pagination.js       # Test script for Pexels pagination
+├── test_pixabay.js          # Test script for Pixabay integration
 ├── services/
 │   ├── pexelsService.js     # Pexels API integration
+│   ├── pixabayService.js    # Pixabay API integration
 │   ├── firebaseService.js   # Firebase Storage integration
-│   └── imageProcessor.js    # Image processing and thumbnail generation
+│   ├── imageProcessor.js    # Image processing and thumbnail generation
+│   ├── duplicateTracker.js  # Duplicate prevention and pagination tracking
+│   └── rateLimiter.js       # API rate limiting
+├── data/
+│   ├── processed_ids.json   # Tracked processed image IDs
+│   └── category_pages.json  # Page tracking per category
 ├── package.json
 ├── env.example
 └── README.md
 ```
 
+## Smart Pagination & Duplicate Prevention
+
+The script now includes intelligent features to handle multiple runs with the same category:
+
+### 🔄 Smart Pagination
+- Automatically tracks which pages have been processed for each category
+- Each subsequent run fetches the next page of results
+- No more duplicate images from re-running the same command
+
+### 🎯 Keyword Rotation
+- Uses alternative keywords for the same category to increase variety
+- Predefined keyword sets for common categories (nature, abstract, city, etc.)
+- Rotates through keywords to discover different types of images
+
+### 🚫 Duplicate Prevention
+- Tracks all processed image IDs locally and in Firebase
+- Prevents re-downloading the same images
+- Works across multiple runs and different machines
+
+### 📄 Page Tracking
+- Remembers which pages have been processed per category/keyword combination
+- Data stored in `data/category_pages.json`
+- Can be reset with `--reset-pagination` flag
+
 ## API Rate Limits
 
 - **Pexels**: 200 requests per hour (free tier)
+- **Pixabay**: 5000 requests per hour (free tier)
 
 The script respects these limits and includes error handling for rate limit exceeded scenarios.
 
@@ -131,6 +201,15 @@ Each uploaded image includes the following metadata:
 - Source: "pexels"
 - Photographer name and URL
 - Image dimensions and color
+- Original URL
+- Download timestamp
+
+### Pixabay Images
+- Source: "pixabay"
+- Photographer name and URL
+- Image dimensions and tags
+- Views, downloads, likes, comments
+- AI generation status
 - Original URL
 - Download timestamp
 

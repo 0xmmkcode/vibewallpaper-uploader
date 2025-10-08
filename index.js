@@ -4,6 +4,7 @@ const path = require('path');
 
 // Import services
 const PexelsService = require('./services/pexelsService');
+const PixabayService = require('./services/pixabayService');
 const FirebaseService = require('./services/firebaseService');
 const ImageProcessor = require('./services/imageProcessor');
 
@@ -13,7 +14,7 @@ class ImageDownloaderUploader {
     this.initializeServices();
     this.downloadDir = process.env.DOWNLOAD_DIR || './downloads';
     this.thumbnailDir = path.join(this.downloadDir, 'thumbnails');
-    this.maxImagesPerSource = parseInt(process.env.MAX_IMAGES_PER_SOURCE) || 10;
+    this.maxImagesPerSource = parseInt(process.env.MAX_IMAGES_PER_SOURCE) || 50;
     this.thumbnailSizes = ['small']; // Default thumbnail sizes
   }
 
@@ -22,12 +23,19 @@ class ImageDownloaderUploader {
    */
   validateEnvironment() {
     const required = [
-      'PEXELS_API_KEY',
       'FIREBASE_PROJECT_ID',
       'FIREBASE_PRIVATE_KEY',
       'FIREBASE_CLIENT_EMAIL',
       'FIREBASE_STORAGE_BUCKET'
     ];
+
+    // Check for at least one image source API key
+    const hasPexels = !!process.env.PEXELS_API_KEY;
+    const hasPixabay = !!process.env.PIXABAY_API_KEY;
+    
+    if (!hasPexels && !hasPixabay) {
+      throw new Error('At least one image source API key is required: PEXELS_API_KEY or PIXABAY_API_KEY');
+    }
 
     const missing = required.filter(key => !process.env[key]);
     
@@ -40,7 +48,16 @@ class ImageDownloaderUploader {
    * Initialize all services
    */
   initializeServices() {
-    this.pexelsService = new PexelsService(process.env.PEXELS_API_KEY);
+    // Initialize Pexels service if API key is available
+    if (process.env.PEXELS_API_KEY) {
+      this.pexelsService = new PexelsService(process.env.PEXELS_API_KEY);
+    }
+    
+    // Initialize Pixabay service if API key is available
+    if (process.env.PIXABAY_API_KEY) {
+      this.pixabayService = new PixabayService(process.env.PIXABAY_API_KEY);
+    }
+    
     this.firebaseService = new FirebaseService(
       process.env.FIREBASE_PROJECT_ID,
       process.env.FIREBASE_PRIVATE_KEY,
@@ -72,16 +89,55 @@ class ImageDownloaderUploader {
       await fs.ensureDir(this.downloadDir);
       await fs.ensureDir(this.thumbnailDir);
 
-      // Download images from Pexels only
-      const pexelsResults = await this.downloadFromPexels(keyword, category, thumbnailSizes);
-
-      // Process results
-      const allDownloadResults = pexelsResults;
-      console.log(`✅ Pexels: Downloaded ${pexelsResults.length} images`);
+      // Download images from available sources
+      const allDownloadResults = [];
       
-      // Show final rate limit stats
-      const rateLimitStats = this.pexelsService.getRateLimitStats();
-      console.log(`📊 Final rate limit usage: ${rateLimitStats.hourly.used}/${rateLimitStats.hourly.limit} hourly, ${rateLimitStats.minute.used}/${rateLimitStats.minute.limit} minute`);
+      // Download from Pexels if available
+      if (this.pexelsService) {
+        const pexelsResults = await this.downloadFromPexels(keyword, category, thumbnailSizes);
+        allDownloadResults.push(...pexelsResults);
+        console.log(`✅ Pexels: Downloaded ${pexelsResults.length} images`);
+        
+        // Show Pexels rate limit stats
+        const pexelsRateLimitStats = this.pexelsService.getRateLimitStats();
+        console.log(`📊 Pexels rate limit: ${pexelsRateLimitStats.hourly.used}/${pexelsRateLimitStats.hourly.limit} hourly, ${pexelsRateLimitStats.minute.used}/${pexelsRateLimitStats.minute.limit} minute`);
+      }
+      
+      // Download from Pixabay if available
+      if (this.pixabayService) {
+        const pixabayResults = await this.downloadFromPixabay(keyword, category, thumbnailSizes);
+        allDownloadResults.push(...pixabayResults);
+        console.log(`✅ Pixabay: Downloaded ${pixabayResults.length} images`);
+        
+        // Show Pixabay rate limit stats
+        const pixabayRateLimitStats = this.pixabayService.getRateLimitStats();
+        console.log(`📊 Pixabay rate limit: ${pixabayRateLimitStats.hourly.used}/${pixabayRateLimitStats.hourly.limit} hourly, ${pixabayRateLimitStats.minute.used}/${pixabayRateLimitStats.minute.limit} minute`);
+      }
+
+      // Show duplicate prevention stats
+      const totalProcessed = (this.pexelsService?.getProcessedImageCount() || 0) + (this.pixabayService?.getProcessedImageCount() || 0);
+      console.log(`📋 Duplicate prevention: ${totalProcessed} images previously processed`);
+      
+      // Show pagination stats
+      if (this.pexelsService) {
+        const pexelsPageStats = this.pexelsService.getCategoryPageStats();
+        if (pexelsPageStats[category]) {
+          console.log(`📄 Pexels pagination: Last processed page for "${category}"`);
+          Object.entries(pexelsPageStats[category]).forEach(([keyword, page]) => {
+            console.log(`   - "${keyword}": page ${page}`);
+          });
+        }
+      }
+      
+      if (this.pixabayService) {
+        const pixabayPageStats = this.pixabayService.getCategoryPageStats();
+        if (pixabayPageStats[category]) {
+          console.log(`📄 Pixabay pagination: Last processed page for "${category}"`);
+          Object.entries(pixabayPageStats[category]).forEach(([keyword, page]) => {
+            console.log(`   - "${keyword}": page ${page}`);
+          });
+        }
+      }
 
       if (allDownloadResults.length === 0) {
         console.log('⚠️  No images were downloaded successfully');
@@ -92,6 +148,15 @@ class ImageDownloaderUploader {
 
       // Upload to Firebase Storage and create Firestore documents
       const uploadResults = await this.firebaseService.batchUploadImages(allDownloadResults);
+
+      // Save duplicate tracker state
+      if (this.pexelsService) {
+        await this.pexelsService.saveDuplicateTracker();
+      }
+      if (this.pixabayService) {
+        await this.pixabayService.saveDuplicateTracker();
+      }
+      await this.firebaseService.saveDuplicateTracker();
 
       // Display results
       this.displayResults(uploadResults, keyword, category);
@@ -110,18 +175,19 @@ class ImageDownloaderUploader {
    * @returns {Promise<Array>} Array of download results
    */
   async downloadFromPexels(keyword, category, thumbnailSizes) {
-    console.log(`🔍 Searching Pexels for: "${keyword}"`);
+    console.log(`🔍 Searching Pexels for: "${keyword}" in category "${category}"`);
     
     try {
-      const searchResults = await this.pexelsService.searchPhotos(keyword, this.maxImagesPerSource);
+      // Use the new category-aware search method
+      const searchResults = await this.pexelsService.searchPhotosForCategory(keyword, category, this.maxImagesPerSource);
       const photos = searchResults.photos || [];
       
       if (photos.length === 0) {
-        console.log('📭 No photos found on Pexels');
+        console.log('📭 No new photos found on Pexels for this category/page');
         return [];
       }
 
-      console.log(`📸 Found ${photos.length} photos on Pexels`);
+      console.log(`📸 Found ${photos.length} new photos on Pexels`);
 
       const downloadResults = [];
       
@@ -158,6 +224,63 @@ class ImageDownloaderUploader {
     }
   }
 
+  /**
+   * Download images from Pixabay
+   * @param {string} keyword - Search keyword
+   * @param {string} category - Category for organizing images
+   * @param {Array} thumbnailSizes - Array of thumbnail sizes to generate
+   * @returns {Promise<Array>} Array of download results
+   */
+  async downloadFromPixabay(keyword, category, thumbnailSizes) {
+    console.log(`🔍 Searching Pixabay for: "${keyword}" in category "${category}"`);
+    
+    try {
+      // Use the new category-aware search method
+      const searchResults = await this.pixabayService.searchImagesForCategory(keyword, category, this.maxImagesPerSource);
+      const images = searchResults.hits || [];
+      
+      if (images.length === 0) {
+        console.log('📭 No new images found on Pixabay for this category/page');
+        return [];
+      }
+
+      console.log(`📸 Found ${images.length} new images on Pixabay`);
+
+      const downloadResults = [];
+      
+      for (const image of images) {
+        try {
+          const filePath = await this.pixabayService.downloadImage(image, this.downloadDir);
+          const metadata = this.pixabayService.getImageMetadata(image);
+          
+          // Generate thumbnails
+          console.log(`🖼️  Generating thumbnails for ${path.basename(filePath)}`);
+          const thumbnails = await this.imageProcessor.generateMultipleThumbnails(
+            filePath, 
+            this.thumbnailDir, 
+            thumbnailSizes
+          );
+          
+          downloadResults.push({
+            filePath,
+            metadata,
+            source: 'pixabay',
+            category,
+            thumbnails
+          });
+        } catch (error) {
+          console.warn(`⚠️  Failed to download Pixabay image ${image.id}:`, error.message);
+        }
+      }
+
+      return downloadResults;
+
+    } catch (error) {
+      console.error('❌ Pixabay service error:', error.message);
+      throw error;
+    }
+  }
+
 
   /**
    * Generate category name from keyword
@@ -186,6 +309,7 @@ class ImageDownloaderUploader {
     console.log(`📂 Category: "${category}"`);
     console.log(`📈 Total processed: ${uploadResults.summary.total}`);
     console.log(`✅ Successfully uploaded: ${uploadResults.summary.successful}`);
+    console.log(`⏭️  Skipped duplicates: ${uploadResults.summary.skipped || 0}`);
     console.log(`❌ Failed uploads: ${uploadResults.summary.failed}`);
     
     if (uploadResults.successful.length > 0) {
@@ -207,6 +331,13 @@ class ImageDownloaderUploader {
           });
         }
         console.log('');
+      });
+    }
+
+    if (uploadResults.skipped && uploadResults.skipped.length > 0) {
+      console.log('\n⏭️  Skipped duplicates:');
+      uploadResults.skipped.forEach((skipped, index) => {
+        console.log(`  ${index + 1}. ${path.basename(skipped.filePath)} (${skipped.photoId})`);
       });
     }
 
@@ -263,8 +394,20 @@ async function main() {
     // Get keyword and category from command line arguments
     const keyword = process.argv[2] || 'nature';
     const category = process.argv[3] || null; // Optional category override
+    const resetPagination = process.argv[4] === '--reset-pagination'; // Optional reset pagination flag
     
     const downloader = new ImageDownloaderUploader();
+    
+    // Reset pagination if requested
+    if (resetPagination && category) {
+      console.log(`🔄 Resetting pagination for category: ${category}`);
+      if (downloader.pexelsService) {
+        downloader.pexelsService.duplicateTracker.resetCategoryPages(category, keyword);
+      }
+      if (downloader.pixabayService) {
+        downloader.pixabayService.duplicateTracker.resetCategoryPages(category, keyword);
+      }
+    }
     
     // Download and upload images with options
     const options = {

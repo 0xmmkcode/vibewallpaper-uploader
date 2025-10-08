@@ -28,6 +28,7 @@ Each photo document contains the following fields:
   "blurHash": "L6PZfSi_.AyE_3t7t7R**0o#DgR4", // Blur hash for loading placeholder
   "createdAt": "2024-01-01T00:00:00Z",    // Upload timestamp
   "downloadCount": 0,                     // Download counter
+  "visitCount": 1,                        // Visit counter (starts at 1)
   "isFeatured": false,                    // Featured status
   "source": "pexels",                     // Source API
   "originalUrl": "https://www.pexels.com/photo/...", // Original photo URL
@@ -53,6 +54,7 @@ Each photo document contains the following fields:
 | `blurHash` | string | Blur hash for smooth loading experience |
 | `createdAt` | string | ISO timestamp of upload |
 | `downloadCount` | number | Number of times downloaded |
+| `visitCount` | number | Number of times viewed/visited |
 | `isFeatured` | boolean | Whether photo is featured |
 | `source` | string | Source API ("pexels") |
 | `originalUrl` | string | Original photo URL from source |
